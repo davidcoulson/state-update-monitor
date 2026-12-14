@@ -1,4 +1,5 @@
 """state_update_monitor.reload_code: dropping the loaded modules makes the next import read the disk."""
+import asyncio
 import importlib
 import sys
 from pathlib import Path
@@ -115,6 +116,8 @@ def harness(monkeypatch):
     monkeypatch.setattr("homeassistant.helpers.service.async_register_admin_service", register)
     monkeypatch.setattr(state_update_monitor, "async_register_admin_service", register)
     monkeypatch.setattr(state_update_monitor, "async_get_platforms", lambda *a: hass.platforms())
+    # The new code's final repair sweep needs a registry; this stand-in has none to hold.
+    monkeypatch.setattr(ir, "async_get", lambda _hass: SimpleNamespace(issues={}))
     state_update_monitor._register_reload_code(hass)
     yield hass
     monkeypatch.undo()
@@ -145,6 +148,7 @@ async def test_reload_fires_an_event_with_both_versions(harness):
 
 async def test_an_import_error_puts_the_previous_code_back(harness, monkeypatch):
     old_flow = config_entries.HANDLERS.get(DOMAIN)
+    real_import = state_update_monitor._import_code
     monkeypatch.setattr(state_update_monitor, "_import_code", _fail_import_after_flow)
     with pytest.raises(HomeAssistantError, match="previous code is running again"):
         await harness.call()
@@ -153,7 +157,7 @@ async def test_an_import_error_puts_the_previous_code_back(harness, monkeypatch)
     assert sys.modules[PKG] is state_update_monitor
     assert config_entries.HANDLERS.get(DOMAIN) is old_flow
     assert [e["ok"] for e in harness.events] == [False]
-    monkeypatch.undo()
+    monkeypatch.setattr(state_update_monitor, "_import_code", real_import)
     await harness.call()  # not latched
 
 
@@ -403,3 +407,94 @@ async def test_one_listener_and_it_goes_with_the_last_entry(repair_hass):
     first.state = ConfigEntryState.NOT_LOADED
     state_update_monitor._unload_entry_done(hass, first)
     assert "unsub" not in data
+
+
+@pytest.mark.parametrize("text", ["{", "[]"])
+def test_an_unreadable_manifest_gives_no_signature(text):
+    real = Path.read_text
+
+    def read_text(self, *args, **kwargs):
+        return text if self.name == "manifest.json" else real(self, *args, **kwargs)
+
+    with patch.object(Path, "read_text", read_text):
+        assert state_update_monitor._code_signature() is None
+        assert state_update_monitor._requirements() is None
+
+
+async def test_a_repair_raised_during_the_check_is_not_cleared(repair_hass):
+    hass = repair_hass
+    await state_update_monitor._async_setup_entry_done(hass)
+    with patch.object(state_update_monitor, "_RUNNING_CODE", "changed"):
+        first = _repair(hass, "1.0.1")
+        await hass.async_block_till_done()
+    late = []
+    real = hass.async_add_executor_job
+
+    def job(func, *args):  # a future, as the real one returns
+        return asyncio.ensure_future(run(func, *args))
+
+    async def run(func, *args):
+        result = await real(func, *args)
+        late.append(_repair(hass, "9.9.9"))  # raised while the check ran
+        return result
+
+    with patch.object(hass, "async_add_executor_job", job):
+        await state_update_monitor._async_clear_if_same_code(hass)
+    assert _repairs(hass) == set(late)
+    assert first not in _repairs(hass)
+
+
+async def test_changed_requirements_leave_the_restart_repair(repair_hass):
+    hass = repair_hass
+    await state_update_monitor._async_setup_entry_done(hass)
+    with patch.object(state_update_monitor, "_requirements", lambda: ["some-new-package==1.0"]):
+        waiting = _repair(hass, "1.0.1")
+        await hass.async_block_till_done()
+    assert waiting in _repairs(hass)
+
+
+async def test_a_check_started_before_a_reload_does_not_clear_during_it(repair_hass):
+    hass = repair_hass
+    await state_update_monitor._async_setup_entry_done(hass)
+    with patch.object(state_update_monitor, "_RUNNING_CODE", "changed"):
+        waiting = _repair(hass, "1.0.1")
+        await hass.async_block_till_done()
+    real = hass.async_add_executor_job
+
+    def job(func, *args):
+        return asyncio.ensure_future(run(func, *args))
+
+    async def run(func, *args):
+        result = await real(func, *args)
+        hass.data[f"{DOMAIN}_reloading"] = True  # a reload begins while the check runs
+        return result
+
+    with patch.object(hass, "async_add_executor_job", job):
+        await state_update_monitor._async_clear_if_same_code(hass)
+    assert waiting in _repairs(hass)
+    assert hass.data[f"{DOMAIN}_hot_reload"].pop("recheck")
+
+
+async def test_a_repair_raised_during_a_reload_is_left_to_its_final_check(repair_hass):
+    hass = repair_hass
+    await state_update_monitor._async_setup_entry_done(hass)
+    hass.data[f"{DOMAIN}_reloading"] = True
+    waiting = _repair(hass, "1.0.1")
+    await hass.async_block_till_done()
+    assert waiting in _repairs(hass)
+    hass.data.pop(f"{DOMAIN}_reloading")
+    await state_update_monitor._async_clear_if_same_code(hass)
+    assert waiting not in _repairs(hass)
+
+
+async def test_a_rollback_does_not_clear_repairs_but_a_reload_does(harness, monkeypatch):
+    cleared = []
+    real_import = state_update_monitor._import_code
+    monkeypatch.setattr(state_update_monitor, "_clear_restart_repairs", lambda *a, **k: cleared.append(1))
+    monkeypatch.setattr(state_update_monitor, "_import_code", _fail_import_after_flow)
+    with pytest.raises(HomeAssistantError):
+        await harness.call()
+    assert cleared == []
+    monkeypatch.setattr(state_update_monitor, "_import_code", real_import)
+    await harness.call()  # the new module's own sweep runs against the stand-in registry
+    assert harness.data.get(f"{DOMAIN}_hot_reload", {}).get("sweeping") is None
