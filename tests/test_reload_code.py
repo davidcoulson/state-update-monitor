@@ -1,13 +1,17 @@
 """state_update_monitor.reload_code: dropping the loaded modules makes the next import read the disk."""
 import importlib
 import sys
+from pathlib import Path
+from unittest.mock import patch
 import types
 from types import SimpleNamespace
 
 import pytest
 from homeassistant import config_entries
 from homeassistant.config_entries import ConfigEntryState, OperationNotAllowed
+from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import issue_registry as ir
 
 from custom_components import state_update_monitor
 
@@ -68,6 +72,9 @@ class FakeConfigEntries:
         entry = next(e for e in self.entries if e.entry_id == entry_id)
         entry.state = self.setup_states.pop(0) if self.setup_states else ConfigEntryState.LOADED
         return entry.state is ConfigEntryState.LOADED
+
+    def async_get_entry(self, entry_id):
+        return next((e for e in self.entries if e.entry_id == entry_id), None)
 
     async def async_forward_entry_unload(self, entry, platform):
         return True
@@ -273,3 +280,126 @@ async def test_failed_platform_cleanup_in_the_rollback_keeps_the_new_code(harnes
         await harness.call()
     with pytest.raises(HomeAssistantError, match="last rollback left"):
         await harness.call()
+
+
+async def test_an_entry_removed_during_the_reload_is_skipped(harness):
+    other = _entry("Second", "second")
+    harness.config_entries.entries.append(other)
+    real_setup = harness.config_entries.async_setup
+
+    async def setup(entry_id):
+        if entry_id == "first":  # first to be set up: the other goes away meanwhile
+            harness.config_entries.entries.remove(other)
+        return await real_setup(entry_id)
+
+    harness.config_entries.async_setup = setup
+    await harness.call()
+    assert harness.config_entries.entries[0].state is ConfigEntryState.LOADED
+    assert [e["ok"] for e in harness.events] == [True]
+
+
+async def test_a_setup_that_raises_after_the_swap_puts_the_previous_code_back(harness):
+    real_setup = harness.config_entries.async_setup
+    raised = []
+
+    async def setup(entry_id):
+        if not raised:  # the new code's setup call
+            raised.append(True)
+            raise OperationNotAllowed("state changed")
+        return await real_setup(entry_id)
+
+    harness.config_entries.async_setup = setup
+    with pytest.raises(HomeAssistantError, match="previous code is running again"):
+        await harness.call()
+    assert sys.modules[PKG] is state_update_monitor
+    assert harness.config_entries.entries[0].state is ConfigEntryState.LOADED
+
+
+# The Marketplace's "Restart required" repair, on a real (bare) hass for the registry and bus.
+
+
+@pytest.fixture
+async def repair_hass(tmp_path):
+    hass = HomeAssistant(str(tmp_path))
+    await ir.async_load(hass)
+    hass.config_entries = FakeConfigEntries(_entry("First", "first"))
+    yield hass
+    state_update_monitor._stop_listening(hass)
+    await hass.async_block_till_done()
+
+
+def _repair(hass, version, issue_domain=DOMAIN):
+    issue_id = f"restart_required_{issue_domain}/{version}"
+    ir.async_create_issue(
+        hass,
+        "marketplace",
+        issue_id,
+        is_fixable=True,
+        issue_domain=issue_domain,
+        severity=ir.IssueSeverity.WARNING,
+        translation_key="restart_required",
+    )
+    return issue_id
+
+
+def _repairs(hass):
+    return {i for (d, i) in ir.async_get(hass).issues if d == "marketplace"}
+
+
+async def test_setup_clears_the_running_versions_repair_and_keeps_others(repair_hass):
+    hass = repair_hass
+    mine = _repair(hass, state_update_monitor._CODE_VERSION)
+    newer = _repair(hass, "99.0.0")
+    other = _repair(hass, "99.0.0", issue_domain="someone_else")
+    with patch.object(state_update_monitor, "_RUNNING_CODE", "changed"):
+        await state_update_monitor._async_setup_entry_done(hass)
+    assert _repairs(hass) == {newer, other}
+    assert mine not in _repairs(hass)
+
+
+async def test_an_update_with_no_python_change_clears_its_repair(repair_hass):
+    hass = repair_hass
+    await state_update_monitor._async_setup_entry_done(hass)
+    other = _repair(hass, "99.0.0", issue_domain="someone_else")
+    issue = _repair(hass, "99.0.0")
+    await hass.async_block_till_done()
+    assert _repairs(hass) == {other}
+    assert issue not in _repairs(hass)
+
+
+async def test_a_repair_for_changed_code_waits(repair_hass):
+    hass = repair_hass
+    with patch.object(state_update_monitor, "_RUNNING_CODE", "changed"):
+        await state_update_monitor._async_setup_entry_done(hass)
+        issue = _repair(hass, "99.0.0")
+        await hass.async_block_till_done()
+    assert issue in _repairs(hass)
+
+
+async def test_a_repair_is_left_when_the_code_cannot_be_hashed(repair_hass):
+    hass = repair_hass
+    with patch.object(state_update_monitor, "_RUNNING_CODE", None):
+        await state_update_monitor._async_setup_entry_done(hass)
+        issue = _repair(hass, "99.0.0")
+        await hass.async_block_till_done()
+    assert issue in _repairs(hass)
+
+
+def test_code_signature_is_none_when_a_file_cannot_be_read():
+    with patch.object(Path, "read_bytes", side_effect=OSError):
+        assert state_update_monitor._code_signature() is None
+
+
+async def test_one_listener_and_it_goes_with_the_last_entry(repair_hass):
+    hass = repair_hass
+    await state_update_monitor._async_setup_entry_done(hass)
+    data = hass.data[f"{DOMAIN}_hot_reload"]
+    unsub = data["unsub"]
+    await state_update_monitor._async_setup_entry_done(hass)  # a second entry
+    assert data["unsub"] is unsub
+    first = hass.config_entries.entries[0]
+    state_update_monitor._unload_entry_done(hass, _entry("Other", "other"))  # first still loaded
+    assert "unsub" in data
+    first.state = ConfigEntryState.NOT_LOADED
+    state_update_monitor._unload_entry_done(hass, first)
+    assert "unsub" not in data
