@@ -2,6 +2,12 @@
 import importlib
 import sys
 import types
+from types import SimpleNamespace
+
+import pytest
+from homeassistant import config_entries
+from homeassistant.config_entries import ConfigEntryState, OperationNotAllowed
+from homeassistant.exceptions import HomeAssistantError
 
 from custom_components import state_update_monitor
 
@@ -28,3 +34,242 @@ def test_forget_code_makes_the_next_import_read_the_disk(tmp_path, monkeypatch):
     assert importlib.import_module("reloadme").VALUE == 2
     assert hass.data == {"components": {"reloadme_other": hass.data["components"]["reloadme_other"]}, "missing_platforms": {}}
     assert sys.modules.pop("reloadme_other") is other  # a name that only starts the same is left alone
+
+
+# The rollback, the refusals and the restart guard, driven through the registered action with
+# a stand-in for Home Assistant (this suite has no real hass).
+
+PKG = "custom_components.state_update_monitor"
+DOMAIN = state_update_monitor.DOMAIN
+
+
+class FakeConfigEntries:
+    """Just enough of hass.config_entries: entries that unload and set up, or are told not to."""
+
+    def __init__(self, *entries):
+        self.entries = list(entries)
+        self.refuse_unload = {}  # entry_id -> False, an exception, or a callable giving either
+        self.setup_states = []  # the states the next setups leave behind, first to last
+
+    def async_entries(self, domain, include_ignore=True, include_disabled=True):
+        return list(self.entries)
+
+    async def async_unload(self, entry_id):
+        refusal = self.refuse_unload.get(entry_id, True)
+        refusal = refusal() if callable(refusal) else refusal
+        if isinstance(refusal, Exception):
+            raise refusal
+        entry = next(e for e in self.entries if e.entry_id == entry_id)
+        if refusal:
+            entry.state = ConfigEntryState.NOT_LOADED
+        return refusal
+
+    async def async_setup(self, entry_id):
+        entry = next(e for e in self.entries if e.entry_id == entry_id)
+        entry.state = self.setup_states.pop(0) if self.setup_states else ConfigEntryState.LOADED
+        return entry.state is ConfigEntryState.LOADED
+
+    async def async_forward_entry_unload(self, entry, platform):
+        return True
+
+
+def _entry(title, entry_id):
+    return SimpleNamespace(title=title, entry_id=entry_id, state=ConfigEntryState.LOADED)
+
+
+class Harness:
+    def __init__(self, *entries):
+        self.config_entries = FakeConfigEntries(*(entries or (_entry("First", "first"),)))
+        self.data = {}
+        self.events = []
+        self.platforms = list  # called for the platforms the integration has up
+        self.bus = SimpleNamespace(async_fire=lambda *a, **k: self.events.append(a[1]))
+
+    async def async_add_executor_job(self, func, *args):
+        return func(*args)
+
+    async_add_import_executor_job = async_add_executor_job
+
+    async def call(self):
+        await self.handler(SimpleNamespace(context=None))
+
+
+@pytest.fixture
+def harness(monkeypatch):
+    """The action registered on a stand-in hass; the real modules and flow handler come back after."""
+    saved = {n: m for n, m in sys.modules.items() if n.startswith(PKG)}
+    flow = config_entries.HANDLERS.get(DOMAIN)
+    hass = Harness()
+
+    def register(_hass, _domain, _service, handler):
+        hass.handler = handler
+
+    # The new code imports the real name; the old module's closure uses the one bound at its import.
+    monkeypatch.setattr("homeassistant.helpers.service.async_register_admin_service", register)
+    monkeypatch.setattr(state_update_monitor, "async_register_admin_service", register)
+    monkeypatch.setattr(state_update_monitor, "async_get_platforms", lambda *a: hass.platforms())
+    state_update_monitor._register_reload_code(hass)
+    yield hass
+    monkeypatch.undo()
+    for name in [n for n in sys.modules if n.startswith(PKG)]:
+        del sys.modules[name]
+    sys.modules.update(saved)
+    setattr(sys.modules["custom_components"], "state_update_monitor", saved[PKG])
+    if flow is None:
+        config_entries.HANDLERS.pop(DOMAIN, None)
+    else:
+        config_entries.HANDLERS[DOMAIN] = flow
+
+
+def _fail_import_after_flow(*_args):
+    """A new code whose config_flow imports (and registers its handler) and then fails."""
+    importlib.import_module(f"{PKG}.config_flow")
+    raise ImportError("boom")
+
+
+async def test_reload_fires_an_event_with_both_versions(harness):
+    await harness.call()
+    version = state_update_monitor._CODE_VERSION
+    assert harness.events == [
+        {"domain": DOMAIN, "ok": True, "version": version, "previous_version": version, "error": None}
+    ]
+    assert sys.modules[PKG] is not state_update_monitor
+
+
+async def test_an_import_error_puts_the_previous_code_back(harness, monkeypatch):
+    old_flow = config_entries.HANDLERS.get(DOMAIN)
+    monkeypatch.setattr(state_update_monitor, "_import_code", _fail_import_after_flow)
+    with pytest.raises(HomeAssistantError, match="previous code is running again"):
+        await harness.call()
+
+    assert harness.config_entries.entries[0].state is ConfigEntryState.LOADED
+    assert sys.modules[PKG] is state_update_monitor
+    assert config_entries.HANDLERS.get(DOMAIN) is old_flow
+    assert [e["ok"] for e in harness.events] == [False]
+    monkeypatch.undo()
+    await harness.call()  # not latched
+
+
+async def test_a_rollback_removes_a_handler_that_was_not_registered(harness, monkeypatch):
+    config_entries.HANDLERS.pop(DOMAIN, None)
+    monkeypatch.setattr(state_update_monitor, "_import_code", _fail_import_after_flow)
+    with pytest.raises(HomeAssistantError):
+        await harness.call()
+    assert DOMAIN not in config_entries.HANDLERS
+
+
+async def test_a_setup_error_puts_the_previous_code_back(harness):
+    harness.config_entries.setup_states = [ConfigEntryState.SETUP_ERROR]
+    with pytest.raises(HomeAssistantError, match="did not set up"):
+        await harness.call()
+    assert harness.config_entries.entries[0].state is ConfigEntryState.LOADED
+    assert sys.modules[PKG] is state_update_monitor
+
+
+async def test_a_rollback_sets_a_retrying_entry_up_again_and_reports_one_that_stays_down(harness):
+    second = _entry("Second", "second")
+    harness.config_entries.entries.append(second)
+    # The new code: the first entry errors, the second retries. The old code: the first stays down.
+    harness.config_entries.setup_states = [
+        ConfigEntryState.SETUP_ERROR,
+        ConfigEntryState.SETUP_RETRY,
+        ConfigEntryState.SETUP_ERROR,
+        ConfigEntryState.SETUP_RETRY,
+    ]
+    with pytest.raises(HomeAssistantError, match=r"did not set up \['First'\] again either"):
+        await harness.call()
+
+
+async def test_a_syntax_error_unloads_nothing(harness, monkeypatch):
+    monkeypatch.setattr(state_update_monitor, "_syntax_error", lambda: "x.py line 3: bad")
+    with pytest.raises(HomeAssistantError, match=r"not reloaded: x.py line 3"):
+        await harness.call()
+    assert harness.config_entries.entries[0].state is ConfigEntryState.LOADED
+    assert sys.modules[PKG] is state_update_monitor
+    assert [e["ok"] for e in harness.events] == [False]
+
+
+def test_syntax_error_names_the_file_and_line(tmp_path, monkeypatch):
+    (tmp_path / "__init__.py").write_text("x = 1\n")
+    monkeypatch.setattr(state_update_monitor, "__file__", str(tmp_path / "__init__.py"))
+    assert state_update_monitor._syntax_error() is None
+    (tmp_path / "bad.py").write_text("x = 1\ndef (:\n")
+    assert state_update_monitor._syntax_error().startswith("bad.py line 2: ")
+
+
+async def test_overlapping_reloads_are_refused(harness):
+    harness.data[f"{DOMAIN}_reloading"] = True  # as while another call imports
+    with pytest.raises(HomeAssistantError, match="already reloading"):
+        await harness.call()
+    assert harness.config_entries.entries[0].state is ConfigEntryState.LOADED
+
+
+@pytest.mark.parametrize("failure", [False, OperationNotAllowed("nope")])
+async def test_a_refused_unload_sets_the_earlier_entries_up_again(harness, failure):
+    harness.config_entries.entries.append(_entry("Second", "second"))
+    harness.config_entries.refuse_unload["second"] = failure
+    with pytest.raises(HomeAssistantError, match="Second did not unload|nope"):
+        await harness.call()
+
+    assert harness.config_entries.entries[0].state is ConfigEntryState.LOADED
+    assert sys.modules[PKG] is state_update_monitor
+    with pytest.raises(HomeAssistantError, match="last rollback left"):
+        await harness.call()  # latched: the stuck entry may be partly torn down
+
+
+async def test_a_refused_unload_names_entries_that_stay_down(harness):
+    harness.config_entries.entries.append(_entry("Second", "second"))
+    harness.config_entries.refuse_unload["second"] = False
+
+    async def setup(entry_id):
+        raise RuntimeError("boom")
+
+    harness.config_entries.async_setup = setup
+    with pytest.raises(HomeAssistantError, match=r"\['First'\] did not set up again either"):
+        await harness.call()
+
+
+async def test_entities_left_after_an_unload_block_the_swap(harness):
+    entry = harness.config_entries.entries[0]
+    harness.platforms = lambda: [SimpleNamespace(config_entry=entry, entities={"sensor.x": 1})]
+    with pytest.raises(HomeAssistantError, match="left entities behind"):
+        await harness.call()
+    assert sys.modules[PKG] is state_update_monitor
+    with pytest.raises(HomeAssistantError, match="last rollback left"):
+        await harness.call()
+
+
+@pytest.mark.parametrize("failure", [False, OperationNotAllowed("nope")])
+async def test_a_refused_unload_in_the_rollback_keeps_the_new_code_and_guards(
+    harness, monkeypatch, failure
+):
+    swapped = []
+
+    def fail(*_args):
+        swapped.append(True)
+        raise ImportError("boom")
+
+    monkeypatch.setattr(state_update_monitor, "_import_code", fail)
+    harness.config_entries.refuse_unload["first"] = lambda: failure if swapped else True
+    with pytest.raises(HomeAssistantError, match="did not unload, so the previous code was not"):
+        await harness.call()
+
+    with pytest.raises(HomeAssistantError, match="last rollback left"):
+        await harness.call()  # the guard replaced the candidate's handler
+
+
+async def test_failed_platform_cleanup_in_the_rollback_keeps_the_new_code(harness):
+    entry = harness.config_entries.entries[0]
+    leftover = SimpleNamespace(config_entry=entry, domain="sensor", entities={"sensor.x": 1})
+    harness.config_entries.setup_states = [ConfigEntryState.SETUP_ERROR]
+
+    async def forward_unload(*_args):
+        raise RuntimeError("cannot unload")
+
+    harness.config_entries.async_forward_entry_unload = forward_unload
+    # The new code's platform is up once its setup has failed.
+    harness.platforms = lambda: [leftover] if entry.state is ConfigEntryState.SETUP_ERROR else []
+    with pytest.raises(HomeAssistantError, match="did not unload"):
+        await harness.call()
+    with pytest.raises(HomeAssistantError, match="last rollback left"):
+        await harness.call()
