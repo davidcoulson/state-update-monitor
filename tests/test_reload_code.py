@@ -168,6 +168,12 @@ async def test_the_integration_record_is_replaced_and_translations_dropped(harne
     assert harness.invalidated == [{DOMAIN}]
 
 
+async def test_the_cached_custom_component_scan_is_dropped_before_rescanning(harness):
+    harness.data[loader.DATA_CUSTOM_COMPONENTS] = "stale scan"
+    await harness.call()
+    assert loader.DATA_CUSTOM_COMPONENTS not in harness.data
+
+
 async def test_a_domain_missing_from_the_rescan_changes_nothing(harness):
     harness.rescan = {}
     with pytest.raises(HomeAssistantError, match="does not accept the files"):
