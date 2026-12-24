@@ -12,7 +12,8 @@ from homeassistant import config_entries
 from homeassistant.config_entries import ConfigEntryState, OperationNotAllowed
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import issue_registry as ir
+from homeassistant import loader
+from homeassistant.helpers import issue_registry as ir, translation
 
 from custom_components import state_update_monitor
 
@@ -88,7 +89,11 @@ def _entry(title, entry_id):
 class Harness:
     def __init__(self, *entries):
         self.config_entries = FakeConfigEntries(*(entries or (_entry("First", "first"),)))
-        self.data = {}
+        self.old_record = object()
+        self.new_record = object()
+        self.data = {"integrations": {DOMAIN: self.old_record}}
+        self.rescan = {DOMAIN: self.new_record}  # what async_get_custom_components finds
+        self.invalidated = []
         self.events = []
         self.platforms = list  # called for the platforms the integration has up
         self.bus = SimpleNamespace(async_fire=lambda *a, **k: self.events.append(a[1]))
@@ -118,6 +123,17 @@ def harness(monkeypatch):
     monkeypatch.setattr(state_update_monitor, "async_get_platforms", lambda *a: hass.platforms())
     # The new code's final repair sweep needs a registry; this stand-in has none to hold.
     monkeypatch.setattr(ir, "async_get", lambda _hass: SimpleNamespace(issues={}))
+
+    async def get_custom_components(_hass):
+        return hass.rescan
+
+    def invalidate(_hass, domains):
+        hass.invalidated.append(domains)
+
+    # The new code imports these names fresh, so the real modules are patched too.
+    for mod in (state_update_monitor, loader, translation):
+        monkeypatch.setattr(mod, "async_get_custom_components", get_custom_components, raising=False)
+        monkeypatch.setattr(mod, "async_invalidate_translations", invalidate, raising=False)
     state_update_monitor._register_reload_code(hass)
     yield hass
     monkeypatch.undo()
@@ -144,6 +160,34 @@ async def test_reload_fires_an_event_with_both_versions(harness):
         {"domain": DOMAIN, "ok": True, "version": version, "previous_version": version, "error": None}
     ]
     assert sys.modules[PKG] is not state_update_monitor
+
+
+async def test_the_integration_record_is_replaced_and_translations_dropped(harness):
+    await harness.call()
+    assert harness.data["integrations"][DOMAIN] is harness.new_record
+    assert harness.invalidated == [{DOMAIN}]
+
+
+async def test_the_cached_custom_component_scan_is_dropped_before_rescanning(harness):
+    harness.data[loader.DATA_CUSTOM_COMPONENTS] = "stale scan"
+    await harness.call()
+    assert loader.DATA_CUSTOM_COMPONENTS not in harness.data
+
+
+async def test_a_domain_missing_from_the_rescan_changes_nothing(harness):
+    harness.rescan = {}
+    with pytest.raises(HomeAssistantError, match="does not accept the files"):
+        await harness.call()
+    assert sys.modules[PKG] is state_update_monitor
+    assert harness.data["integrations"][DOMAIN] is harness.old_record
+    assert harness.invalidated == []
+
+
+async def test_a_rollback_restores_the_old_integration_record(harness, monkeypatch):
+    monkeypatch.setattr(state_update_monitor, "_import_code", _fail_import_after_flow)
+    with pytest.raises(HomeAssistantError):
+        await harness.call()
+    assert harness.data["integrations"][DOMAIN] is harness.old_record
 
 
 async def test_an_import_error_puts_the_previous_code_back(harness, monkeypatch):
