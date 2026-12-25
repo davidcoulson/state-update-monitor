@@ -14,12 +14,8 @@ from custom_components.state_update_monitor.const import DOMAIN
 
 
 @pytest.fixture
-async def platform(tmp_path):
-    """Set up the platform with a local HA event loop and a captured timer."""
-    hass = HomeAssistant(str(tmp_path))
-    dr.async_setup(hass)
-    await dr.async_load(hass, load_empty=True)
-    await er.async_load(hass, load_empty=True)
+async def platform(hass):
+    """Set up the platform on the test hass with a captured timer."""
     unload = []
     entry = SimpleNamespace(
         entry_id="test_entry",
